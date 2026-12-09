@@ -255,6 +255,22 @@ function Get-WifiSerial([string]$manualIp) {
         }
     }
 
+    # 3.5) 端口变了（重启手机/重开无线调试必变）：按 IP 自动嗅探
+    if ($script:pairHelper) {
+        $ipGuess = ''
+        if ($saved) { $ipGuess = ($saved -split ':')[0] }
+        if (-not $ipGuess -and $manualIp) { $ipGuess = ($manualIp -split ':')[0] }
+        if (-not $ipGuess) {
+            $hh = @(Get-TargetHistory)
+            if ($hh.Count -gt 0) { $ipGuess = $hh[0].ip }
+        }
+        if ($ipGuess) {
+            T ('wifi: probing ports on ' + $ipGuess)
+            $hit = Resolve-AdbTarget -IP $ipGuess -OnStatus { param($m) T ('wifi: ' + $m) }
+            if ($hit) { return $hit }
+        }
+    }
+
     # 4) 兜底：USB 首次引导（开启 tcpip 5555 并读取手机 IP）
     $usb = Get-UsbSerial
     if (-not $usb) { return '' }
@@ -556,6 +572,119 @@ function Show-PairDialog {
     $txtConn.Size = New-Object System.Drawing.Size(250, 24)
     $dlg.Controls.Add($txtConn)
 
+    # ---------- 历史地址下拉（点地址框弹出；点行填入，点右侧 × 删除） ----------
+    $state = @{ mode = 'conn' }
+
+    $histPop = New-Object System.Windows.Forms.ListBox
+    $histPop.Visible = $false
+    $histPop.DrawMode = [System.Windows.Forms.DrawMode]::OwnerDrawFixed
+    $histPop.ItemHeight = 38
+    $histPop.IntegralHeight = $false
+    $histPop.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $histPop.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+    $histPop.TabStop = $false
+    $dlg.Controls.Add($histPop)
+
+    $histPrimary = {
+        param($entry)
+        if ($state.mode -eq 'pair') {
+            if ($entry.pairPort -gt 0) { return ('{0}:{1}' -f $entry.ip, $entry.pairPort) }
+            return ('{0}:' -f $entry.ip)
+        }
+        if ($entry.connPort -gt 0) { return ('{0}:{1}' -f $entry.ip, $entry.connPort) }
+        return ('{0}:5555' -f $entry.ip)
+    }
+
+    $refreshHist = {
+        $items = @(Get-TargetHistory)
+        $histPop.BeginUpdate()
+        $histPop.Items.Clear()
+        foreach ($it in $items) { [void]$histPop.Items.Add($it) }
+        $histPop.EndUpdate()
+        return $items.Count
+    }
+
+    $histPop.Add_DrawItem({
+        param($s, $e)
+        if ($e.Index -lt 0) { return }
+        $entry = $histPop.Items[$e.Index]
+        $g = $e.Graphics
+        $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+        $sel = (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0)
+        $bgc = if ($sel) { [System.Drawing.Color]::FromArgb(229, 241, 251) } else { [System.Drawing.Color]::White }
+        $bg = New-Object System.Drawing.SolidBrush($bgc)
+        $g.FillRectangle($bg, $e.Bounds)
+        $bg.Dispose()
+
+        $primary = & $histPrimary $entry
+        $sub = '上次 ' + ($entry.updated -replace 'T', ' ')
+        $f1 = New-Object System.Drawing.Font('Consolas', 10, [System.Drawing.FontStyle]::Bold)
+        $f2 = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
+        $c1 = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(32, 32, 32))
+        $c2 = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::Gray)
+        $g.DrawString($primary, $f1, $c1, [single]($e.Bounds.Left + 8), [single]($e.Bounds.Top + 3))
+        $g.DrawString($sub, $f2, $c2, [single]($e.Bounds.Left + 8), [single]($e.Bounds.Top + 23))
+        $sz = $g.MeasureString('×', $f1)
+        $g.DrawString('×', $f1, $c2, [single]($e.Bounds.Right - $sz.Width - 12), [single]($e.Bounds.Top + 9))
+        $f1.Dispose(); $f2.Dispose(); $c1.Dispose(); $c2.Dispose()
+    })
+
+    $showHist = {
+        param($txt, $mode)
+        $state.mode = $mode
+        $n = & $refreshHist
+        if ($n -le 0) { $histPop.Visible = $false; return }
+        $rows = [Math]::Min($n, 5)
+        $histPop.Location = New-Object System.Drawing.Point($txt.Left, ($txt.Top + $txt.Height + 2))
+        $histPop.Size = New-Object System.Drawing.Size(($txt.Width + 92), (38 * $rows + 6))
+        $histPop.Visible = $true
+        $histPop.BringToFront()
+    }
+
+    $hideTimer = New-Object System.Windows.Forms.Timer
+    $hideTimer.Interval = 180
+    $hideTimer.Add_Tick({
+        $hideTimer.Stop()
+        if ($histPop.Focused) { return }
+        $pos = $histPop.PointToClient([System.Windows.Forms.Cursor]::Position)
+        if ($histPop.ClientRectangle.Contains($pos)) { return }
+        $histPop.Visible = $false
+    })
+
+    $histPop.Add_MouseClick({
+        param($s, $e)
+        $idx = $histPop.IndexFromPoint($e.Location)
+        if ($idx -lt 0) { return }
+        $entry = $histPop.Items[$idx]
+        if ($e.X -ge ($histPop.ClientSize.Width - 34)) {
+            Remove-TargetHistory -IP $entry.ip
+            $n = & $refreshHist
+            if ($n -le 0) { $histPop.Visible = $false }
+            $lblMsg.ForeColor = [System.Drawing.Color]::DimGray
+            $lblMsg.Text = ('已删除历史记录：' + $entry.ip)
+            return
+        }
+        $fill = & $histPrimary $entry
+        if ($state.mode -eq 'pair') {
+            $txtPair.Text = $fill
+            $txtPair.Focus()
+            $txtPair.SelectionStart = $txtPair.Text.Length
+            $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod
+            $lblMsg.Text = '已填入配对地址。端口每次都不一样，请照手机配对弹窗上的数字改掉末尾端口，再填 6 位配对码。'
+        }
+        else {
+            $txtConn.Text = $fill
+            $txtConn.Focus()
+            $txtConn.SelectionStart = $txtConn.Text.Length
+        }
+        $histPop.Visible = $false
+    })
+
+    $txtPair.Add_Click({ & $showHist $txtPair 'pair' })
+    $txtConn.Add_Click({ & $showHist $txtConn 'conn' })
+    $txtPair.Add_Leave({ $hideTimer.Start() })
+    $txtConn.Add_Leave({ $hideTimer.Start() })
+
     $lblConnHint = New-Object System.Windows.Forms.Label
     $lblConnHint.Text = '页面顶部那行'
     $lblConnHint.Location = New-Object System.Drawing.Point(340, 160)
@@ -595,6 +724,12 @@ function Show-PairDialog {
     $dlg.Controls.Add($lblMsg)
 
     $found = @{ pair = ''; conn = '' }
+
+    # 开窗时若历史里有记录，先把上次的连接地址填上（自动发现常因 mDNS 不稳而找不到）
+    $hist0 = @(Get-TargetHistory)
+    if ($hist0.Count -gt 0 -and $hist0[0].connPort -gt 0 -and -not $txtConn.Text.Trim()) {
+        $txtConn.Text = ('{0}:{1}' -f $hist0[0].ip, $hist0[0].connPort)
+    }
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 2000
     $timer.Add_Tick({
@@ -640,6 +775,7 @@ function Show-PairDialog {
             $lblMsg.Text = ('配对失败：' + $r.msg + "`n（配对弹窗关闭后端口即失效，请重新打开再点「自动发现」）")
             return
         }
+        Add-TargetHistory -Target $pair -Kind 'pair'
         $lblMsg.Text = '配对成功，正在连接…'
         $dlg.Refresh()
         $target = $txtConn.Text.Trim()
@@ -650,6 +786,13 @@ function Show-PairDialog {
             return
         }
         $dev = Connect-AdbTarget -Target $target -WaitMs 8000
+        if (-not $dev) {
+            # 配对成功后端口可能又变了：按 IP 自动嗅探一次
+            $timer.Stop()
+            $statusCb = { param($t) $lblMsg.Text = $t; $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod; [System.Windows.Forms.Application]::DoEvents() }
+            $dev = Resolve-AdbTarget -IP ($target -split ':')[0] -OnStatus $statusCb
+            $timer.Start()
+        }
         if (-not $dev) {
             $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
             $lblMsg.Text = '配对成功，但连接没成功。核对「连接地址」是不是页面顶部那行 IP:端口（不是配对弹窗里的端口）。'
@@ -663,6 +806,7 @@ function Show-PairDialog {
     }
 
     $btnDiscover.Add_Click({
+        $timer.Stop()
         $lblMsg.ForeColor = [System.Drawing.Color]::DimGray
         $lblMsg.Text = '正在重新发现…'
         $dlg.Refresh()
@@ -673,11 +817,33 @@ function Show-PairDialog {
         if ($p -or $c) {
             $lblMsg.ForeColor = [System.Drawing.Color]::ForestGreen
             $lblMsg.Text = ('已发现  配对: ' + $(if ($p) { $p } else { '无' }) + '   连接: ' + $(if ($c) { $c } else { '无' }))
+            $timer.Start()
+            return
         }
-        else {
+        # mDNS 没广播：按 IP 自动嗅探端口（无线调试的连接端口每次开启都会变）
+        $ipGuess = ''
+        if ($txtConn.Text.Trim()) { $ipGuess = ($txtConn.Text.Trim() -split ':')[0] }
+        if (-not $ipGuess) { $h0 = @(Get-TargetHistory); if ($h0.Count -gt 0) { $ipGuess = $h0[0].ip } }
+        if (-not $ipGuess) {
             $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod
-            $lblMsg.Text = '没发现广播：确认手机「无线调试」已打开且配对弹窗还在，或手动填地址。'
+            $lblMsg.Text = '没发现广播，也没有可扫的 IP：先在「连接地址」里填一次手机 IP（端口可以空着），再点「自动发现」。'
+            $timer.Start()
+            return
         }
+        $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod
+        $statusCb = { param($t) $lblMsg.Text = $t; $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod; [System.Windows.Forms.Application]::DoEvents() }
+        $serial = Resolve-AdbTarget -IP $ipGuess -OnStatus $statusCb
+        if (-not $serial) {
+            $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
+            $lblMsg.Text = ('扫了一遍 ' + $ipGuess + ' 没找到 adb 端口：确认手机「无线调试」是开着的，且和电脑在同一网络。')
+            $timer.Start()
+            return
+        }
+        $found.conn = $serial
+        $txtConn.Text = $serial
+        $lblMsg.ForeColor = [System.Drawing.Color]::ForestGreen
+        $lblMsg.Text = ('已自动找到连接端口：' + $serial + '，点「仅连接」即可。')
+        $timer.Start()
     })
 
     $btnPairGo.Add_Click($doPair)
@@ -694,8 +860,15 @@ function Show-PairDialog {
         $dlg.Refresh()
         $dev = Connect-AdbTarget -Target $target -WaitMs 8000
         if (-not $dev) {
+            # 端口变了（重启手机/重开无线调试）：按 IP 自动嗅探
+            $timer.Stop()
+            $statusCb = { param($t) $lblMsg.Text = $t; $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod; [System.Windows.Forms.Application]::DoEvents() }
+            $dev = Resolve-AdbTarget -IP ($target -split ':')[0] -OnStatus $statusCb
+            $timer.Start()
+        }
+        if (-not $dev) {
             $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
-            $lblMsg.Text = '连接失败：端口可能已变（重启手机后必变），或手机不在同一网络。'
+            $lblMsg.Text = '连接失败：扫了这个 IP 也没找到 adb 端口。确认手机「无线调试」开着、和电脑同一网络。'
             return
         }
         Save-Target $dev
@@ -706,7 +879,7 @@ function Show-PairDialog {
     })
 
     $btnCancel.Add_Click({ $timer.Stop(); $dlg.Close() })
-    $dlg.Add_FormClosed({ $timer.Stop(); $timer.Dispose() })
+    $dlg.Add_FormClosed({ $timer.Stop(); $timer.Dispose(); $hideTimer.Stop(); $hideTimer.Dispose() })
 
     [void]$dlg.ShowDialog($form)
     if ($dlg.Tag) { return [string]$dlg.Tag }

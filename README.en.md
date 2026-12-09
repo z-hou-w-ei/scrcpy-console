@@ -31,6 +31,8 @@ A Windows front-end for scrcpy: turns the command-line screen mirroring tool int
 | Quality presets | Smooth / Standard / Sharp, mapped to `--max-fps` and video bit-rate |
 | Tray balloon | Confirms the link type and the enabled options on connect |
 | Single-instance wake | While the console sits in the tray, double-clicking the desktop icon brings the panel back instead of doing nothing |
+| Address history | Every paired/connected `IP:port` is remembered; click the address box to see the list, click an entry to fill it, click `×` to delete it |
+| Port self-healing | A changed wireless-debugging port is recovered automatically: direct mDNS query + concurrent port scan + per-port `adb connect` validation |
 
 ## Layout
 
@@ -39,7 +41,7 @@ scrcpy-console/
 ├── src/
 │   ├── launcher/ScrcpyLauncher.cs   silent launcher compiled into scrcpy.exe
 │   ├── scrcpy-gui.ps1               the console (WinForms + tray icon)
-│   ├── wifi-pair.ps1                wireless-debugging pairing (adb pair + mDNS discovery)
+│   ├── wifi-pair.ps1                wireless-debugging pairing (adb pair + direct mDNS + concurrent port scan + address history)
 │   ├── ime-watch.ps1                focus polling, switches keyboard layout
 │   └── hotspot.ps1                  mobile hotspot on/off (WinRT tethering API)
 ├── tools/                           hotspot on / off / toggle .cmd
@@ -91,8 +93,10 @@ Files under `vendor/scrcpy/` are **not** this project's work — they are an unm
 * **USB**: plug the cable, choose “USB 有线”, connect.
 * **Wi-Fi**: phone and PC on the same network (or connected to the PC's mobile hotspot), choose “无线 WiFi”.
   * **Cable-free first pairing (Android 11+)**: on the phone open `Settings → System → Developer options → Wireless debugging`, tap “Pair device with pairing code” and leave that dialog open; on the PC open “无线配对…”, press “自动发现”, type the 6-digit code shown on the phone, then “配对并连接”. No cable, and no `adb tcpip 5555` needed.
-  * The console remembers the working `IP:port` in `wifi.json` next to the scripts (git-ignored) and reconnects automatically on the next launch.
-  * **Ports change after a reboot**: the saved address going stale is normal — run the pairing flow again (usually you only need the fresh `IP:port` from the top of the wireless-debugging page).
+  * Every `IP:port` you pair with or connect to is kept in `wifi.json` next to the scripts (git-ignored): one entry per phone, most-recently-used first, at most 12. Clicking the “配对地址” or “连接地址” box pops up that history; click an entry to fill it in, click the `×` on the right to drop it.
+  * **A changed port is found again automatically**: the wireless-debugging port is randomised every time you toggle it — an Android restriction, and it cannot be pinned without root. When a connect fails the console works down the list for that IP: ① try the remembered port and `5555`; ② send its own mDNS query (not via `adb mdns`, so it still has a chance on multi-NIC and mobile-hotspot setups); ③ scan `30000–49999` concurrently (other ranges if needed) and validate each open port with `adb connect` — the port that works is written back to `wifi.json`. Typically 5–10 seconds, with live progress such as “扫描 30000-34999…”.
+  * **The pairing port still has to be copied by hand**: once the pairing dialog is closed the phone neither listens on nor advertises that port, so it cannot be sniffed. The pairing step therefore still needs the `IP:port` and the 6-digit code from the phone screen; connecting can be fully automatic.
+  * If the phone's **IP** changed too after a reboot (DHCP handed out a new one), type the new IP into “连接地址” (the port may be left empty) and press “自动发现” — it will scan that IP for the port.
   * The legacy route still works: connect over USB once, and the console runs `adb tcpip 5555`, reads the phone IP and connects wirelessly.
   * Wi-Fi mode turns the hotspot on before connecting and restores the previous state on disconnect.
   * mDNS discovery prefers devices **inside the local subnet**, so it will not grab somebody else's phone on the same LAN; if nothing is found, type `IP:port` into the “无线地址” box.
