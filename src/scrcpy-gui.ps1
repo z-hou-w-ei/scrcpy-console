@@ -266,7 +266,7 @@ function Get-WifiSerial([string]$manualIp) {
         }
         if ($ipGuess) {
             T ('wifi: probing ports on ' + $ipGuess)
-            $hit = Resolve-AdbTarget -IP $ipGuess -OnStatus { param($m) T ('wifi: ' + $m) }
+            $hit = Find-AdbDevice -HintIP $ipGuess -OnStatus { param($m) T ('wifi: ' + $m) }
             if ($hit) { return $hit }
         }
     }
@@ -790,7 +790,7 @@ function Show-PairDialog {
             # 配对成功后端口可能又变了：按 IP 自动嗅探一次
             $timer.Stop()
             $statusCb = { param($t) $lblMsg.Text = $t; $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod; [System.Windows.Forms.Application]::DoEvents() }
-            $dev = Resolve-AdbTarget -IP ($target -split ':')[0] -OnStatus $statusCb
+            $dev = Find-AdbDevice -HintIP ($target -split ':')[0] -OnStatus $statusCb
             $timer.Start()
         }
         if (-not $dev) {
@@ -832,7 +832,7 @@ function Show-PairDialog {
         }
         $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod
         $statusCb = { param($t) $lblMsg.Text = $t; $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod; [System.Windows.Forms.Application]::DoEvents() }
-        $serial = Resolve-AdbTarget -IP $ipGuess -OnStatus $statusCb
+        $serial = Find-AdbDevice -HintIP $ipGuess -OnStatus $statusCb
         if (-not $serial) {
             $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
             $lblMsg.Text = ('扫了一遍 ' + $ipGuess + ' 没找到 adb 端口：确认手机「无线调试」是开着的，且和电脑在同一网络。')
@@ -863,7 +863,7 @@ function Show-PairDialog {
             # 端口变了（重启手机/重开无线调试）：按 IP 自动嗅探
             $timer.Stop()
             $statusCb = { param($t) $lblMsg.Text = $t; $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod; [System.Windows.Forms.Application]::DoEvents() }
-            $dev = Resolve-AdbTarget -IP ($target -split ':')[0] -OnStatus $statusCb
+            $dev = Find-AdbDevice -HintIP ($target -split ':')[0] -OnStatus $statusCb
             $timer.Start()
         }
         if (-not $dev) {

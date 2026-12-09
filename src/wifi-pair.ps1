@@ -399,6 +399,112 @@ function Test-HostUp {
     return $false
 }
 
+function Get-NetworkPeers {
+    # 本机各 /24 网段内、ARP 表里真实存在的主机（手机重连后 DHCP 换 IP 时靠它找回来）
+    param([string[]]$Prefixes)
+    if (-not $Prefixes) { $Prefixes = @(Get-LocalPrefixes) }
+    $seen = @{}
+    $out = @()
+    try {
+        foreach ($n in (Get-NetNeighbor -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+            $ip = [string]$n.IPAddress
+            if ($ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { continue }
+            if (-not (Test-LocalIp -IP $ip -Prefixes $Prefixes)) { continue }
+            if ($n.State -eq 'Unreachable') { continue }
+            $mac = [string]$n.LinkLayerAddress
+            if (-not $mac -or $mac -eq '00-00-00-00-00-00' -or $mac -eq 'FF-FF-FF-FF-FF-FF') { continue }
+            if ($ip -match '\.(0|1|255)$') { continue }
+            if ($seen.ContainsKey($ip)) { continue }
+            $seen[$ip] = $true
+            $out += $ip
+        }
+    } catch { }
+    if ($out.Count -eq 0) {
+        # 老系统兜底：解析 arp -a
+        foreach ($line in (arp -a 2>$null)) {
+            if ($line -match '^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+([0-9a-fA-F-]{11,17})\s') {
+                $ip = $Matches[1]
+                $mac = $Matches[2]
+                if ($ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { continue }
+                if (-not (Test-LocalIp -IP $ip -Prefixes $Prefixes)) { continue }
+                if ($ip -match '\.(0|1|255)$') { continue }
+                if ($mac -eq 'ff-ff-ff-ff-ff-ff' -or $mac -eq '00-00-00-00-00-00') { continue }
+                if ($seen.ContainsKey($ip)) { continue }
+                $seen[$ip] = $true
+                $out += $ip
+            }
+        }
+    }
+    return $out
+}
+
+function Find-AdbDevice {
+    # 不知道手机现在用哪个 IP / 哪个端口时，在全网段里找：提示 IP -> mDNS -> ARP 邻居
+    param([string]$HintIP = '', [scriptblock]$OnStatus, [int]$MaxScanHosts = 3)
+    $say = { param($m) if ($OnStatus) { & $OnStatus $m } }
+
+    # 1) 先按提示 IP（历史地址）完整嗅探一遍
+    if ($HintIP) {
+        $hit = Resolve-AdbTarget -IP $HintIP -OnStatus $OnStatus
+        if ($hit) { return $hit }
+    }
+
+    # 2) mDNS：不依赖已知 IP，直接拿 IP:端口
+    & $say 'mDNS 查询中…'
+    $prefixes = @(Get-LocalPrefixes)
+    foreach ($a in (Get-AdbPortsByMdns -TimeoutMs 1500)) {
+        $ip = ($a -split ':')[0]
+        if (-not (Test-LocalIp -IP $ip -Prefixes $prefixes)) { continue }
+        & $say ('mDNS 发现 ' + $a)
+        $hit = Connect-AdbTarget -Target $a -WaitMs 2500
+        if ($hit) { Save-Target $hit; return $hit }
+    }
+
+    # 3) ARP 邻居里逐个试：先快试历史端口/5555，再扫主区间
+    $cands = @()
+    foreach ($h in (Get-TargetHistory)) { if ($cands -notcontains $h.ip) { $cands += [string]$h.ip } }
+    foreach ($p in (Get-NetworkPeers -Prefixes $prefixes)) { if ($cands -notcontains $p) { $cands += $p } }
+    if ($HintIP -and ($cands -notcontains $HintIP)) { $cands = @($HintIP) + $cands }
+    if ($cands.Count -eq 0) { & $say '网段里没找到其他设备。'; return '' }
+    # 同网段设备少的排前面：手机热点一般就一台，家庭路由可能几十台
+    $segCount = @{}
+    foreach ($ip in $cands) {
+        $seg = (($ip -split '\.')[0..2] -join '.')
+        $segCount[$seg] = 1 + [int]$segCount[$seg]
+    }
+    $cands = @($cands | Sort-Object { $segCount[(($_ -split '\.')[0..2] -join '.')] })
+    $show = ($cands | Select-Object -First 6) -join ', '
+    if ($cands.Count -gt 6) { $show = $show + (' 等 ' + $cands.Count + ' 台') }
+    & $say ('候选设备: ' + $show)
+
+    foreach ($ip in $cands) {
+        $ports = @()
+        foreach ($h in (Get-TargetHistory)) { if ($h.ip -eq $ip -and $h.connPort -gt 0) { $ports += [int]$h.connPort } }
+        $ports += 5555
+        foreach ($p in ($ports | Select-Object -Unique)) {
+            if (-not [AdbNet]::Probe($ip, [int]$p, 500)) { continue }
+            & $say ('快试命中 ' + $ip + ':' + $p)
+            $hit = Connect-AdbTarget -Target ($ip + ':' + $p) -WaitMs 2500
+            if ($hit) { Save-Target $hit; return $hit }
+        }
+    }
+
+    $n = 0
+    foreach ($ip in $cands) {
+        if ($n -ge $MaxScanHosts) { break }
+        if (-not (Test-HostUp -IP $ip)) { continue }
+        $n++
+        & $say ('扫描 ' + $ip + ' 的 30000-49999…')
+        $ports = @(Invoke-PortScanRange -IP $ip -From 30000 -To 49999)
+        foreach ($p in $ports) {
+            & $say ('命中 ' + $ip + ':' + $p + '，正在握手…')
+            $hit = Connect-AdbTarget -Target ($ip + ':' + $p) -WaitMs 1500
+            if ($hit) { Save-Target $hit; return $hit }
+        }
+    }
+    return ''
+}
+
 function Resolve-AdbTarget {
     # 给定手机 IP（可以是 ip:port），返回可用的 adb 序列号 ip:port；找不到返回空串
     param([string]$IP, [scriptblock]$OnStatus)
@@ -432,12 +538,12 @@ function Resolve-AdbTarget {
 
     # 3) 并发扫端口（Android 无线调试的连接端口基本落在 30000-49999）
     $hostUp = Test-HostUp -IP $IP
-    if (-not $hostUp) { & $say ($IP + ' 没回应 ping/ARP，只扫主区间试试。') }
+    if (-not $hostUp) {
+        & $say ($IP + ' 不在网内（ping 不通、ARP 也没有），跳过扫描。')
+        return ''
+    }
     $ranges = @(@(30000, 49999), @(50000, 60999), @(10000, 29999))
-    $rangeNo = 0
     foreach ($r in $ranges) {
-        $rangeNo++
-        if (-not $hostUp -and $rangeNo -gt 1) { break }
         $end = [int]$r[1]
         $cur = [int]$r[0]
         while ($cur -le $end) {
@@ -624,6 +730,6 @@ if ($HistoryRemove) {
     Write-Host ('已删除历史: ' + $HistoryRemove)
 }
 if ($FindPort) {
-    $t = Resolve-AdbTarget -IP $FindPort -OnStatus { param($m) Write-Host $m }
+    $t = Find-AdbDevice -HintIP $FindPort -OnStatus { param($m) Write-Host $m }
     Write-Host ('resolve = ' + $t)
 }
