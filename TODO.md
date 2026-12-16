@@ -60,3 +60,25 @@
 **IP 变更补充（同日）**：实测手机 IP 从 `.176` 变成 `.224` 后只按历史 IP 扫是找不到的。`Find-AdbDevice` 改为三级：提示 IP 完整嗅探 → mDNS 任意应答 → **ARP 邻居表遍历**（`Get-NetNeighbor` + `arp -a` 兜底，排除网关/广播/空 MAC），候选按「同网段设备数升序」排序（热点只有一台设备，家庭路由几十台），每台先快试历史端口与 5555，再挑前 3 台扫主区间。另：`Test-HostUp` 为假时直接跳过扫描，省掉对已下线 IP 的白扫。
 
 ---
+
+## 4. 误点「自动发现」后取消不掉 —— **已实现（可中断扫描）**
+
+**现状（实现前）**：`Find-AdbDevice` / `Resolve-AdbTarget` 在 UI 线程上同步跑完整轮扫描（单目标实测 15.8 秒，多候选更久）。期间只有 `DoEvents` 在派发消息，点「取消」的点击虽然进得来，但处理函数里直接 `$dlg.Close()`，等于在扫描栈中间把控件释放掉，后续回调往已销毁的控件写文本 —— 表现就是"点了没反应、窗口卡死"。
+
+**实现做法**：
+
+* `wifi-pair.ps1` 新增取消令牌 `New-CancelFlag` / `Test-Cancelled`（用哈希表，保证在 scriptblock 与事件回调之间是引用语义），并给 `Connect-AdbTarget` / `Invoke-PortScanRange` / `Resolve-AdbTarget` / `Find-AdbDevice` 全部加 `-Cancel`
+* 检查点铺在每个循环入口、每片端口扫描前后、每次 `adb connect` 轮询里；`Connect-AdbTarget` 轮询 600ms → 250ms，`Invoke-PortScanRange` 片大小 5000 → 2000（单片约 150–250ms），把"最坏等待"压到一片之内
+* GUI：`$script:pairCancel` / `$script:pairBusy`；扫描期间「自动发现 / 配对并连接 / 仅连接」置灰、`取消` 保持可用；**忙碌时「取消」只置取消位并提示"正在取消…"，绝不 Close**，由扫描方在下一个检查点退出后收尾并恢复按钮
+* 进度回调改为限频 120ms 的 `DoEvents`（原来每次都来一次，重入过密反而拖慢），取消后文案显示「已取消自动发现」
+* 关窗（按 X）时也置取消位，避免残留扫描继续跑
+
+**实测**：
+
+* 函数级：896ms 置取消位 → 2457ms 返回（含不可中断的 1.5s mDNS 查询）；同一目标不取消要 15803ms
+* 对话框级（真实 `Show-PairDialog` 源码 + 打桩慢扫描驱动）：点「取消」→ **144ms** 退出，按钮恢复，状态行「已取消自动发现」
+* 真实 app 冒烟：对话框正常打开、「自动发现」走 mDNS 快路找到 `192.168.137.224:41437`、「取消」正常关闭，无异常
+
+**踩坑记录**：用 `[System.IO.File]::WriteAllText` 不带 BOM 回写 `scrcpy-gui.ps1`，PowerShell 5.1 会按 ANSI 读，中文注释乱码导致脚本启动即退出（现象是双击无反应、trace 不更新）。改这几个脚本必须保持 **UTF-8 带 BOM**。
+
+---

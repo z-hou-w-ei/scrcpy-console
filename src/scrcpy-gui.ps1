@@ -521,6 +521,7 @@ $tray.Add_DoubleClick({ Show-Panel })
 # 配对端口只在手机弹窗打开期间有效；连上后地址写进 wifi.json 供下次直接用。
 function Show-PairDialog {
     if (-not $script:pairHelper) { return '' }
+    T 'pair: dialog opening'
 
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = '无线配对（Android 11+ 无线调试）'
@@ -725,6 +726,34 @@ function Show-PairDialog {
 
     $found = @{ pair = ''; conn = '' }
 
+    # ---- 可取消 / 防重入状态 ----
+    # 用 $script: 前缀是必须的：事件回调和扫描回调里给变量赋值时，只有脚本作用域的
+    # 变量能跨调用保住；普通局部变量赋值只会落在回调自己的作用域里，等于没写。
+    $script:pairCancel = New-CancelFlag
+    $script:pairBusy = $false
+    $script:pairPump = Get-Date
+
+    # 统一进度回调：刷文案 + 限频 DoEvents。
+    # DoEvents 的作用是让窗口能重绘、也能把「取消」的点击派发进来；
+    # 限频 120ms 是为了避免重入过密反过来拖慢扫描。
+    $progressCb = {
+        param($t)
+        try {
+            if (Test-Cancelled $script:pairCancel) {
+                $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
+                $lblMsg.Text = '正在取消…'
+                return
+            }
+            $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod
+            $lblMsg.Text = [string]$t
+            $now = Get-Date
+            if (($now - $script:pairPump).TotalMilliseconds -ge 120) {
+                $script:pairPump = $now
+                [System.Windows.Forms.Application]::DoEvents()
+            }
+        } catch { }
+    }
+
     # 开窗时若历史里有记录，先把上次的连接地址填上（自动发现常因 mDNS 不稳而找不到）
     $hist0 = @(Get-TargetHistory)
     if ($hist0.Count -gt 0 -and $hist0[0].connPort -gt 0 -and -not $txtConn.Text.Trim()) {
@@ -733,6 +762,7 @@ function Show-PairDialog {
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 2000
     $timer.Add_Tick({
+        if ($script:pairBusy) { return }   # 正在扫描时别让 2 秒轮询再来抢一次 mDNS
         try {
             $p = Get-PairingTarget
             $c = Get-ConnectionTarget
@@ -755,6 +785,7 @@ function Show-PairDialog {
     $timer.Start()
 
     $doPair = {
+        if ($script:pairBusy) { return }
         $pair = $txtPair.Text.Trim()
         if (-not $pair) {
             $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
@@ -766,89 +797,118 @@ function Show-PairDialog {
             $lblMsg.Text = '配对码是手机弹窗上的 6 位数字。'
             return
         }
-        $lblMsg.ForeColor = [System.Drawing.Color]::DimGray
-        $lblMsg.Text = '正在配对…'
-        $dlg.Refresh()
-        $r = Invoke-AdbPair -Target $pair -Code $txtCode.Text.Trim()
-        if (-not $r.ok) {
-            $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
-            $lblMsg.Text = ('配对失败：' + $r.msg + "`n（配对弹窗关闭后端口即失效，请重新打开再点「自动发现」）")
-            return
-        }
-        Add-TargetHistory -Target $pair -Kind 'pair'
-        $lblMsg.Text = '配对成功，正在连接…'
-        $dlg.Refresh()
-        $target = $txtConn.Text.Trim()
-        if (-not $target) { $target = $found.conn }
-        if (-not $target) {
-            $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod
-            $lblMsg.Text = '配对成功。请把手机「无线调试」页顶部那行 IP 地址和端口 填到「连接地址」，再点「仅连接」。'
-            return
-        }
-        $dev = Connect-AdbTarget -Target $target -WaitMs 8000
-        if (-not $dev) {
-            # 配对成功后端口可能又变了：按 IP 自动嗅探一次
+        $script:pairBusy = $true
+        $btnDiscover.Enabled = $false; $btnPairGo.Enabled = $false; $btnConnOnly.Enabled = $false; $btnCancel.Enabled = $true
+        $script:pairCancel.value = $false
+        try {
+            $lblMsg.ForeColor = [System.Drawing.Color]::DimGray
+            $lblMsg.Text = '正在配对…'
+            $dlg.Refresh()
+            $r = Invoke-AdbPair -Target $pair -Code $txtCode.Text.Trim()
+            if (-not $r.ok) {
+                $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
+                $lblMsg.Text = ('配对失败：' + $r.msg + "`n（配对弹窗关闭后端口即失效，请重新打开再点「自动发现」）")
+                return
+            }
+            Add-TargetHistory -Target $pair -Kind 'pair'
+            $lblMsg.Text = '配对成功，正在连接…'
+            $dlg.Refresh()
+            $target = $txtConn.Text.Trim()
+            if (-not $target) { $target = $found.conn }
+            if (-not $target) {
+                $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod
+                $lblMsg.Text = '配对成功。请把手机「无线调试」页顶部那行 IP 地址和端口 填到「连接地址」，再点「仅连接」。'
+                return
+            }
+            $dev = Connect-AdbTarget -Target $target -WaitMs 8000 -Cancel $script:pairCancel
+            if (-not $dev -and -not (Test-Cancelled $script:pairCancel)) {
+                # 配对成功后端口可能又变了：按 IP 自动嗅探一次
+                $timer.Stop()
+                $dev = Find-AdbDevice -HintIP ($target -split ':')[0] -OnStatus $progressCb -Cancel $script:pairCancel
+                $timer.Start()
+            }
+            if (Test-Cancelled $script:pairCancel) {
+                $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
+                $lblMsg.Text = '已取消。'
+                return
+            }
+            if (-not $dev) {
+                $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
+                $lblMsg.Text = '配对成功，但连接没成功。核对「连接地址」是不是页面顶部那行 IP:端口（不是配对弹窗里的端口）。'
+                return
+            }
+            Save-Target $dev
+            $dlg.Tag = $dev
             $timer.Stop()
-            $statusCb = { param($t) $lblMsg.Text = $t; $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod; [System.Windows.Forms.Application]::DoEvents() }
-            $dev = Find-AdbDevice -HintIP ($target -split ':')[0] -OnStatus $statusCb
-            $timer.Start()
+            $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+            $dlg.Close()
+        } finally {
+            $script:pairBusy = $false
+            $btnDiscover.Enabled = $true; $btnPairGo.Enabled = $true; $btnConnOnly.Enabled = $true; $btnCancel.Enabled = $true
         }
-        if (-not $dev) {
-            $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
-            $lblMsg.Text = '配对成功，但连接没成功。核对「连接地址」是不是页面顶部那行 IP:端口（不是配对弹窗里的端口）。'
-            return
-        }
-        Save-Target $dev
-        $dlg.Tag = $dev
-        $timer.Stop()
-        $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
-        $dlg.Close()
     }
 
     $btnDiscover.Add_Click({
-        $timer.Stop()
-        $lblMsg.ForeColor = [System.Drawing.Color]::DimGray
-        $lblMsg.Text = '正在重新发现…'
-        $dlg.Refresh()
-        $p = Get-PairingTarget
-        $c = Get-ConnectionTarget
-        if ($p) { $found.pair = $p; $txtPair.Text = $p }
-        if ($c) { $found.conn = $c; $txtConn.Text = $c }
-        if ($p -or $c) {
-            $lblMsg.ForeColor = [System.Drawing.Color]::ForestGreen
-            $lblMsg.Text = ('已发现  配对: ' + $(if ($p) { $p } else { '无' }) + '   连接: ' + $(if ($c) { $c } else { '无' }))
-            $timer.Start()
-            return
-        }
-        # mDNS 没广播：按 IP 自动嗅探端口（无线调试的连接端口每次开启都会变）
-        $ipGuess = ''
-        if ($txtConn.Text.Trim()) { $ipGuess = ($txtConn.Text.Trim() -split ':')[0] }
-        if (-not $ipGuess) { $h0 = @(Get-TargetHistory); if ($h0.Count -gt 0) { $ipGuess = $h0[0].ip } }
-        if (-not $ipGuess) {
+        if ($script:pairBusy) { return }        # DoEvents 期间的重复点击直接忽略
+        $script:pairBusy = $true
+        $btnDiscover.Enabled = $false; $btnPairGo.Enabled = $false; $btnConnOnly.Enabled = $false; $btnCancel.Enabled = $true
+        $script:pairCancel.value = $false        # 新一轮发现，先清掉上一次的取消标记
+        try {
+            $timer.Stop()
+            $lblMsg.ForeColor = [System.Drawing.Color]::DimGray
+            $lblMsg.Text = '正在重新发现…'
+            $dlg.Refresh()
+            $p = Get-PairingTarget
+            $c = Get-ConnectionTarget
+            if ($p) { $found.pair = $p; $txtPair.Text = $p }
+            if ($c) { $found.conn = $c; $txtConn.Text = $c }
+            if ($p -or $c) {
+                $lblMsg.ForeColor = [System.Drawing.Color]::ForestGreen
+                $lblMsg.Text = ('已发现  配对: ' + $(if ($p) { $p } else { '无' }) + '   连接: ' + $(if ($c) { $c } else { '无' }))
+                $timer.Start()
+                return
+            }
+            # mDNS 没广播：按 IP 自动嗅探端口（无线调试的连接端口每次开启都会变）
+            $ipGuess = ''
+            if ($txtConn.Text.Trim()) { $ipGuess = ($txtConn.Text.Trim() -split ':')[0] }
+            if (-not $ipGuess) { $h0 = @(Get-TargetHistory); if ($h0.Count -gt 0) { $ipGuess = $h0[0].ip } }
+            if (-not $ipGuess) {
+                $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod
+                $lblMsg.Text = '没发现广播，也没有可扫的 IP：先在「连接地址」里填一次手机 IP（端口可以空着），再点「自动发现」。'
+                $timer.Start()
+                return
+            }
             $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod
-            $lblMsg.Text = '没发现广播，也没有可扫的 IP：先在「连接地址」里填一次手机 IP（端口可以空着），再点「自动发现」。'
+            $lblMsg.Text = '正在扫描…（随时可以点「取消」）'
+            $dlg.Refresh()
+            $serial = Find-AdbDevice -HintIP $ipGuess -OnStatus $progressCb -Cancel $script:pairCancel
+            if (Test-Cancelled $script:pairCancel) {
+                $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
+                $lblMsg.Text = '已取消自动发现。'
+                $timer.Start()
+                return
+            }
+            if (-not $serial) {
+                $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
+                $lblMsg.Text = ('扫了一遍 ' + $ipGuess + ' 没找到 adb 端口：确认手机「无线调试」是开着的，且和电脑在同一网络。')
+                $timer.Start()
+                return
+            }
+            $found.conn = $serial
+            $txtConn.Text = $serial
+            $lblMsg.ForeColor = [System.Drawing.Color]::ForestGreen
+            $lblMsg.Text = ('已自动找到连接端口：' + $serial + '，点「仅连接」即可。')
             $timer.Start()
-            return
+        } finally {
+            $script:pairBusy = $false
+            $btnDiscover.Enabled = $true; $btnPairGo.Enabled = $true; $btnConnOnly.Enabled = $true; $btnCancel.Enabled = $true
         }
-        $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod
-        $statusCb = { param($t) $lblMsg.Text = $t; $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod; [System.Windows.Forms.Application]::DoEvents() }
-        $serial = Find-AdbDevice -HintIP $ipGuess -OnStatus $statusCb
-        if (-not $serial) {
-            $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
-            $lblMsg.Text = ('扫了一遍 ' + $ipGuess + ' 没找到 adb 端口：确认手机「无线调试」是开着的，且和电脑在同一网络。')
-            $timer.Start()
-            return
-        }
-        $found.conn = $serial
-        $txtConn.Text = $serial
-        $lblMsg.ForeColor = [System.Drawing.Color]::ForestGreen
-        $lblMsg.Text = ('已自动找到连接端口：' + $serial + '，点「仅连接」即可。')
-        $timer.Start()
     })
 
     $btnPairGo.Add_Click($doPair)
 
     $btnConnOnly.Add_Click({
+        if ($script:pairBusy) { return }
         $target = $txtConn.Text.Trim()
         if (-not $target) { $target = $found.conn }
         if (-not $target) {
@@ -856,33 +916,63 @@ function Show-PairDialog {
             $lblMsg.Text = '请先填「连接地址」（手机无线调试页顶部那行 IP:端口）。'
             return
         }
-        $lblMsg.Text = '正在连接…'
-        $dlg.Refresh()
-        $dev = Connect-AdbTarget -Target $target -WaitMs 8000
-        if (-not $dev) {
-            # 端口变了（重启手机/重开无线调试）：按 IP 自动嗅探
+        $script:pairBusy = $true
+        $btnDiscover.Enabled = $false; $btnPairGo.Enabled = $false; $btnConnOnly.Enabled = $false; $btnCancel.Enabled = $true
+        $script:pairCancel.value = $false
+        try {
+            $lblMsg.Text = '正在连接…'
+            $dlg.Refresh()
+            $dev = Connect-AdbTarget -Target $target -WaitMs 8000 -Cancel $script:pairCancel
+            if (-not $dev -and -not (Test-Cancelled $script:pairCancel)) {
+                # 端口变了（重启手机/重开无线调试）：按 IP 自动嗅探
+                $timer.Stop()
+                $dev = Find-AdbDevice -HintIP ($target -split ':')[0] -OnStatus $progressCb -Cancel $script:pairCancel
+                $timer.Start()
+            }
+            if (Test-Cancelled $script:pairCancel) {
+                $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
+                $lblMsg.Text = '已取消。'
+                return
+            }
+            if (-not $dev) {
+                $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
+                $lblMsg.Text = '连接失败：扫了这个 IP 也没找到 adb 端口。确认手机「无线调试」开着、和电脑同一网络。'
+                return
+            }
+            Save-Target $dev
+            $dlg.Tag = $dev
             $timer.Stop()
-            $statusCb = { param($t) $lblMsg.Text = $t; $lblMsg.ForeColor = [System.Drawing.Color]::DarkGoldenrod; [System.Windows.Forms.Application]::DoEvents() }
-            $dev = Find-AdbDevice -HintIP ($target -split ':')[0] -OnStatus $statusCb
-            $timer.Start()
+            $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+            $dlg.Close()
+        } finally {
+            $script:pairBusy = $false
+            $btnDiscover.Enabled = $true; $btnPairGo.Enabled = $true; $btnConnOnly.Enabled = $true; $btnCancel.Enabled = $true
         }
-        if (-not $dev) {
-            $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
-            $lblMsg.Text = '连接失败：扫了这个 IP 也没找到 adb 端口。确认手机「无线调试」开着、和电脑同一网络。'
-            return
-        }
-        Save-Target $dev
-        $dlg.Tag = $dev
-        $timer.Stop()
-        $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
-        $dlg.Close()
     })
 
-    $btnCancel.Add_Click({ $timer.Stop(); $dlg.Close() })
-    $dlg.Add_FormClosed({ $timer.Stop(); $timer.Dispose(); $hideTimer.Stop(); $hideTimer.Dispose() })
+    # 取消：正在扫描/连接时只置取消位、立刻给反馈，由扫描循环在下一个检查点退出；
+    # 绝不能在这里 Close —— 那会在扫描栈中间释放控件，后续回调全部报错，表现就是"点了没反应、窗口卡死"。
+    $btnCancel.Add_Click({
+        if ($script:pairBusy) {
+            $script:pairCancel.value = $true
+            $lblMsg.ForeColor = [System.Drawing.Color]::Firebrick
+            $lblMsg.Text = '正在取消…'
+            $btnCancel.Enabled = $false
+            return
+        }
+        $timer.Stop()
+        $dlg.Close()
+    })
+    $dlg.Add_FormClosed({
+        # 关窗口时也置取消位：万一是在扫描中途按 X 关的，让残留的扫描尽快退出
+        if ($script:pairCancel) { $script:pairCancel.value = $true }
+        $script:pairBusy = $false
+        $timer.Stop(); $timer.Dispose(); $hideTimer.Stop(); $hideTimer.Dispose()
+    })
 
     [void]$dlg.ShowDialog($form)
-    if ($dlg.Tag) { return [string]$dlg.Tag }
+    if ($dlg.Tag) { T ('pair: dialog done tag=' + $dlg.Tag); return [string]$dlg.Tag }
+    T 'pair: dialog closed without target'
     return ''
 }
 

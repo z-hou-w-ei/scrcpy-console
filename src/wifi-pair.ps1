@@ -30,6 +30,18 @@ param(
 
 $script:adb = if ($AdbExe) { $AdbExe } else { Join-Path $PSScriptRoot 'adb.exe' }
 
+# ---------- cancellation ----------
+# 取消令牌：GUI 点「取消」时把 .value 置 $true，所有耗时循环在每个检查点自行退出。
+# 这样点取消能在几百毫秒内生效，而不是等整轮扫描跑完。令牌用哈希表，
+# 因为它在 scriptblock / 事件回调之间传递，需要引用语义（不能靠作用域复制）。
+
+function New-CancelFlag { return @{ value = $false; reason = '' } }
+
+function Test-Cancelled {
+    param($Flag)
+    return [bool]($Flag -and $Flag.value)
+}
+
 # ---------- basic adb wrappers ----------
 
 function Get-ConnectedDevices {
@@ -117,16 +129,18 @@ function Get-ConnectionTarget {
 }
 
 function Connect-AdbTarget {
-    param([string]$Target, [int]$WaitMs = 6000)
+    param([string]$Target, [int]$WaitMs = 6000, $Cancel = $null)
     if (-not $Target) { return '' }
+    if (Test-Cancelled $Cancel) { return '' }
     $Target = $Target.Trim()
     if ($Target -notmatch ':') { $Target = $Target + ':5555' }
     if ($VerboseOutput) { Write-Host "adb connect $Target" }
     (& $script:adb connect $Target 2>&1) | Out-Null
     $deadline = (Get-Date).AddMilliseconds($WaitMs)
     while ((Get-Date) -lt $deadline) {
+        if (Test-Cancelled $Cancel) { return '' }
         foreach ($d in (Get-ConnectedDevices)) { if ($d -eq $Target) { return $d } }
-        Start-Sleep -Milliseconds 600
+        Start-Sleep -Milliseconds 250
     }
     return ''
 }
@@ -365,11 +379,14 @@ public class AdbNet
 }
 
 function Invoke-PortScanRange {
-    # 分片扫描（片内多工作线程并发），每片结束回调一次，方便 GUI 刷进度、DoEvents 保活
-    param([string]$IP, [int]$From, [int]$To, [int]$SliceSize = 5000, [int]$PerChunk = 400, [int]$Workers = 8, [int]$TimeoutMs = 150, [scriptblock]$OnSlice)
+    # 分片扫描（片内多工作线程并发），每片结束回调一次，方便 GUI 刷进度、DoEvents 保活。
+    # 片小一点（2000）是为了让取消检查更频繁：单片约 150-250ms，点取消最多等一片就退出。
+    param([string]$IP, [int]$From, [int]$To, [int]$SliceSize = 2000, [int]$PerChunk = 400, [int]$Workers = 8, [int]$TimeoutMs = 150, [scriptblock]$OnSlice, $Cancel = $null)
     for ($s = $From; $s -le $To; $s += $SliceSize) {
+        if (Test-Cancelled $Cancel) { return @() }
         $e = [Math]::Min($To, $s + $SliceSize - 1)
         if ($OnSlice) { & $OnSlice $s $e }
+        if (Test-Cancelled $Cancel) { return @() }
         $hit = @()
         try { $hit = @([AdbNet]::ScanFast($IP, $s, $e, $TimeoutMs, $PerChunk, $Workers)) } catch { $hit = @() }
         if ($hit.Count -gt 0) { return $hit }
@@ -440,25 +457,28 @@ function Get-NetworkPeers {
 
 function Find-AdbDevice {
     # 不知道手机现在用哪个 IP / 哪个端口时，在全网段里找：提示 IP -> mDNS -> ARP 邻居
-    param([string]$HintIP = '', [scriptblock]$OnStatus, [int]$MaxScanHosts = 3)
+    param([string]$HintIP = '', [scriptblock]$OnStatus, [int]$MaxScanHosts = 3, $Cancel = $null)
     $say = { param($m) if ($OnStatus) { & $OnStatus $m } }
 
     # 1) 先按提示 IP（历史地址）完整嗅探一遍
     if ($HintIP) {
-        $hit = Resolve-AdbTarget -IP $HintIP -OnStatus $OnStatus
+        $hit = Resolve-AdbTarget -IP $HintIP -OnStatus $OnStatus -Cancel $Cancel
         if ($hit) { return $hit }
+        if (Test-Cancelled $Cancel) { return '' }
     }
 
     # 2) mDNS：不依赖已知 IP，直接拿 IP:端口
     & $say 'mDNS 查询中…'
     $prefixes = @(Get-LocalPrefixes)
     foreach ($a in (Get-AdbPortsByMdns -TimeoutMs 1500)) {
+        if (Test-Cancelled $Cancel) { return '' }
         $ip = ($a -split ':')[0]
         if (-not (Test-LocalIp -IP $ip -Prefixes $prefixes)) { continue }
         & $say ('mDNS 发现 ' + $a)
-        $hit = Connect-AdbTarget -Target $a -WaitMs 2500
+        $hit = Connect-AdbTarget -Target $a -WaitMs 2500 -Cancel $Cancel
         if ($hit) { Save-Target $hit; return $hit }
     }
+    if (Test-Cancelled $Cancel) { return '' }
 
     # 3) ARP 邻居里逐个试：先快试历史端口/5555，再扫主区间
     $cands = @()
@@ -478,27 +498,31 @@ function Find-AdbDevice {
     & $say ('候选设备: ' + $show)
 
     foreach ($ip in $cands) {
+        if (Test-Cancelled $Cancel) { return '' }
         $ports = @()
         foreach ($h in (Get-TargetHistory)) { if ($h.ip -eq $ip -and $h.connPort -gt 0) { $ports += [int]$h.connPort } }
         $ports += 5555
         foreach ($p in ($ports | Select-Object -Unique)) {
+            if (Test-Cancelled $Cancel) { return '' }
             if (-not [AdbNet]::Probe($ip, [int]$p, 500)) { continue }
             & $say ('快试命中 ' + $ip + ':' + $p)
-            $hit = Connect-AdbTarget -Target ($ip + ':' + $p) -WaitMs 2500
+            $hit = Connect-AdbTarget -Target ($ip + ':' + $p) -WaitMs 2500 -Cancel $Cancel
             if ($hit) { Save-Target $hit; return $hit }
         }
     }
 
     $n = 0
     foreach ($ip in $cands) {
+        if (Test-Cancelled $Cancel) { return '' }
         if ($n -ge $MaxScanHosts) { break }
         if (-not (Test-HostUp -IP $ip)) { continue }
         $n++
         & $say ('扫描 ' + $ip + ' 的 30000-49999…')
-        $ports = @(Invoke-PortScanRange -IP $ip -From 30000 -To 49999)
+        $ports = @(Invoke-PortScanRange -IP $ip -From 30000 -To 49999 -Cancel $Cancel)
+        if (Test-Cancelled $Cancel) { return '' }
         foreach ($p in $ports) {
             & $say ('命中 ' + $ip + ':' + $p + '，正在握手…')
-            $hit = Connect-AdbTarget -Target ($ip + ':' + $p) -WaitMs 1500
+            $hit = Connect-AdbTarget -Target ($ip + ':' + $p) -WaitMs 1500 -Cancel $Cancel
             if ($hit) { Save-Target $hit; return $hit }
         }
     }
@@ -507,8 +531,9 @@ function Find-AdbDevice {
 
 function Resolve-AdbTarget {
     # 给定手机 IP（可以是 ip:port），返回可用的 adb 序列号 ip:port；找不到返回空串
-    param([string]$IP, [scriptblock]$OnStatus)
+    param([string]$IP, [scriptblock]$OnStatus, $Cancel = $null)
     if (-not $IP) { return '' }
+    if (Test-Cancelled $Cancel) { return '' }
     $IP = ([string]$IP).Trim()
     if ($IP -match '^(\d{1,3}(?:\.\d{1,3}){3}):\d+$') { $IP = $Matches[1] }
     if ($IP -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return '' }
@@ -520,9 +545,10 @@ function Resolve-AdbTarget {
     foreach ($h in (Get-TargetHistory)) { if ($h.ip -eq $IP -and $h.connPort -gt 0) { $cands += [int]$h.connPort } }
     $cands += 5555
     foreach ($p in ($cands | Select-Object -Unique)) {
+        if (Test-Cancelled $Cancel) { return '' }
         & $say ('先试 ' + $IP + ':' + $p)
         if ([AdbNet]::Probe($IP, [int]$p, 600)) {
-            $hit = Connect-AdbTarget -Target ($IP + ':' + $p) -WaitMs 4000
+            $hit = Connect-AdbTarget -Target ($IP + ':' + $p) -WaitMs 4000 -Cancel $Cancel
             if ($hit) { Save-Target $hit; return $hit }
         }
     }
@@ -530,11 +556,13 @@ function Resolve-AdbTarget {
     # 2) mDNS 直查（无线调试开着时 _adb-tls-connect 会一直广播）
     & $say 'mDNS 查询中…'
     foreach ($a in (Get-AdbPortsByMdns -TimeoutMs 1500)) {
+        if (Test-Cancelled $Cancel) { return '' }
         if ($a -notlike ($IP + ':*')) { continue }
         & $say ('mDNS 发现 ' + $a)
-        $hit = Connect-AdbTarget -Target $a -WaitMs 4000
+        $hit = Connect-AdbTarget -Target $a -WaitMs 4000 -Cancel $Cancel
         if ($hit) { Save-Target $hit; return $hit }
     }
+    if (Test-Cancelled $Cancel) { return '' }
 
     # 3) 并发扫端口（Android 无线调试的连接端口基本落在 30000-49999）
     $hostUp = Test-HostUp -IP $IP
@@ -547,18 +575,20 @@ function Resolve-AdbTarget {
         $end = [int]$r[1]
         $cur = [int]$r[0]
         while ($cur -le $end) {
+            if (Test-Cancelled $Cancel) { return '' }
             $sliceCb = {
                 param($s, $e)
                 if ($OnStatus) { & $OnStatus ('扫描 ' + $s + '-' + $e + '…') }
             }
-            $ports = @(Invoke-PortScanRange -IP $IP -From $cur -To $end -OnSlice $sliceCb)
+            $ports = @(Invoke-PortScanRange -IP $IP -From $cur -To $end -OnSlice $sliceCb -Cancel $Cancel)
+            if (Test-Cancelled $Cancel) { return '' }
             if ($ports.Count -eq 0) { break }
             $next = $cur
             foreach ($p in $ports) {
                 # 记录推进位置：即使这个开放端口不是 adb，也不重复扫
                 if ($p + 1 -gt $next) { $next = $p + 1 }
                 & $say ('命中 ' + $IP + ':' + $p + '，正在握手…')
-                $hit = Connect-AdbTarget -Target ($IP + ':' + $p) -WaitMs 1500
+                $hit = Connect-AdbTarget -Target ($IP + ':' + $p) -WaitMs 1500 -Cancel $Cancel
                 if ($hit) { Save-Target $hit; return $hit }
             }
             if ($next -le $cur) { $next = $cur + 1 }
