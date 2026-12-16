@@ -82,3 +82,48 @@
 **踩坑记录**：用 `[System.IO.File]::WriteAllText` 不带 BOM 回写 `scrcpy-gui.ps1`，PowerShell 5.1 会按 ANSI 读，中文注释乱码导致脚本启动即退出（现象是双击无反应、trace 不更新）。改这几个脚本必须保持 **UTF-8 带 BOM**。
 
 ---
+## 5. 「恢复屏幕亮度」不生效 —— **已实现（唤醒 + 手动模式 + 回读校验）**
+
+**现状（实现前）**：断开投屏后手机屏幕停在最暗档，看着像全黑；托盘「恢复屏幕亮度」也救不回来，而 `brightness.ps1 -Restore` 还打印 `restored = True`（假成功）。
+
+**实测出的两条硬规律**（Meizu 20 Pro / Android 16，均可复现）：
+
+* **屏幕熄灭时写亮度完全不生效**：`dumpsys display` 里 `state OFF` 时，`cmd display set-brightness 0.0` 之后的写入全被丢弃，`mScreenBrightness` 一直停在 0.0；`KEYCODE_WAKEUP` 点亮后再写立刻生效（0.5 → 0.49999997）。断开投屏时手机往往已经锁屏，所以旧代码的还原是"写了等于没写"。
+* **自动亮度会在 1 秒内覆盖写入**：`screen_brightness_mode=1` 时写 0.9，读回 0.0；切到 mode=0 后写 0.6，1.5 秒与 4.5 秒读回都是 0.6。也就是说压暗/还原都必须先临时切手动。
+* 顺带发现：亮度是斜坡爬到目标的（约 0.087/秒），写后立刻读会读到中间值，所以校验要等 1 秒以上，判据用「> 0.05 即不是全黑」而不是精确相等。
+
+**实现做法**：
+
+* `Get-OnlineSerials` / `Get-AnySerial` 改为只认 `adb devices` 里 `device` 状态的机子：无线调试端口变了老 serial 失效时，自动落到当前在线的那台
+* 新增 `Get-ScreenState`（解析 `dumpsys display` 的 `state ON|OFF`）与 `Enable-Screen`（灭屏就 `KEYCODE_WAKEUP`，只点亮不滑动解锁，最多 2 次）
+* `Apply-DimBrightness` 先唤醒 → 切 mode 0 → 写 0.0 并回读校验（4 次）
+* `Restore-Brightness` 重写：唤醒 → 切 mode 0 → 写回记录值 → 回读校验（3 次）→ 仍不行就 `cmd display reset-brightness-configuration` 兜底 → 最后按记录写回原 mode；如果写回自动亮度后实测又变成全黑（暗环境下自动亮度自己算到底），退回手动 + 原值，保证拿起来能看清
+* 没有 `brightness-session.json` 时**不碰任何亮度和模式设置**（避免没开过低亮的人被莫名关掉自动亮度）；设备不在线时保留记录，下次连上或下次启动再还原
+* GUI：`Stop-DimBrightness` 返回是否真的还原成功；托盘「恢复屏幕亮度」按结果显示不同提示，失败时再跑一次 `Repair-BrightnessIfStuck`；`Repair-BrightnessIfStuck` 只在屏幕本来就亮着时动手（屏灭时去"修"等于替用户点亮手机）
+
+**实测**：
+
+| 场景 | 压暗前 | 压暗后 | 还原后 |
+|---|---|---|---|
+| 手动亮度，还原时屏幕已熄 | 0.0728 | 0.0 | 0.0728（顺带把屏幕唤醒了） |
+| 自动亮度，还原时屏幕已熄 | 1.0 | 0.0 | 1.0，mode 回到 1 |
+
+两条路径都验证了 `settings` 里的原值一并写回（150 / 2047），session 文件在成功后删除。
+
+---
+
+## 6. 无线配对少敲键盘（自动填地址 + 回车配对） —— **已实现**
+
+**现状（实现前）**：配对要手抄手机上那串 `IP:端口`，再抄 6 位码，两处都得对着屏幕核对。
+
+**实现做法**：
+
+* 手机开着「使用配对码配对设备」弹窗时会广播 `_adb-tls-pairing`，所以配对窗口 `Add_Shown` 后立刻抓一次 mDNS（`BeginInvoke` 排到 WinForms 初始焦点分配之后），命中就填「配对地址」并把光标放到「配对码」；2 秒轮询兜住晚到的广播
+* `$dlg.AcceptButton = 配对并连接`、`$dlg.CancelButton = 取消` —— 敲完 6 位直接回车即配对，Esc 取消（扫描中 Esc 只置取消位，不会关窗）
+* 没收到广播时焦点留在「配对地址」让人手填；已有地址（手填/历史）时焦点直接落在配对码
+
+**实测**：真机开配对窗口 → 3 个输入框就位、连接地址按历史自动填、状态行「已发现 配对: 未广播 / 连接: …」（手机当时没开配对弹窗，属预期）；打桩环境验证 `Shown → BeginInvoke → Focus` 确实能把焦点落到指定输入框（`焦点=t2  FILLED-BY-ADB  ContainsFocus=True`）。
+
+**为什么不做二维码配对**：二维码方向反了——手机扫完是**手机去连电脑**的端口，电脑侧要跑 SPAKE2(edwards25519)+HKDF+AES-GCM 的配对服务端。adb 37.0.1 二进制里连 `WIFI:T:ADB` 字符串都没有（`pair` 只有客户端 `HOST[:PORT] [CODE]`），Android Studio 是自带一套 Java 实现才做到的；.NET 连 curve25519 原语都没有，PowerShell 脚本里实现不了。
+
+---

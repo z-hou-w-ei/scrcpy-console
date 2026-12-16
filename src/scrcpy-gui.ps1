@@ -56,9 +56,15 @@ if (Test-Path $brightnessHelper) {
 T ('brightness helper: ' + $script:brightnessHelperOK)
 
 function Stop-DimBrightness {
-    if ($script:brightnessHelperOK) { Restore-Brightness | Out-Null }
+    # 返回 $true = 已还原；$false = 没记录 / 手机不在线 / 写不进去（会话文件留着，下次再试）
+    $ok = $false
+    if ($script:brightnessHelperOK) {
+        $ok = Restore-Brightness
+        T ('dim: restore ' + $(if ($ok) { 'ok' } else { 'skipped-or-failed' }))
+    }
     if ($script:dimActive) { T 'dim: cleared' }
     $script:dimActive = $false
+    return $ok
 }
 
 # ---------- hotspot helpers (WiFi mirroring needs the mobile hotspot) ----------
@@ -509,8 +515,10 @@ $miStop.Add_Click({
     Show-Panel
 })
 $miBright.Add_Click({
-    Stop-DimBrightness
-    Set-Status '已把手机亮度还原为投屏前的设置' 'ok'
+    $ok = Stop-DimBrightness
+    if (-not $ok -and $script:brightnessHelperOK) { Repair-BrightnessIfStuck }
+    $msg = if ($ok) { '已把手机亮度还原为投屏前的设置' } else { '没有待还原的亮度记录（或手机不在线）；若屏幕仍是黑的，解锁手机后再点一次' }
+    Set-Status $msg $(if ($ok) { 'ok' } else { 'idle' })
     Show-Panel
 })
 $miExit.Add_Click({ $form.Close() })
@@ -533,7 +541,7 @@ function Show-PairDialog {
     $dlg.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
 
     $hint = New-Object System.Windows.Forms.Label
-    $hint.Text = "手机上：设置 → 系统 → 开发者选项 → 无线调试`n点「使用配对码配对设备」，让那个弹窗保持打开；`n电脑上点「自动发现」，把 6 位配对码填进来。`n全程不需要数据线。"
+    $hint.Text = "手机上：设置 → 系统 → 开发者选项 → 无线调试`n点「使用配对码配对设备」，让那个弹窗保持打开；`n这里的「自动发现」会把配对地址自己填好，敲 6 位配对码 → 回车。`n全程不需要数据线。"
     $hint.Location = New-Object System.Drawing.Point(12, 10)
     $hint.Size = New-Object System.Drawing.Size(452, 76)
     $hint.ForeColor = [System.Drawing.Color]::DimGray
@@ -574,7 +582,7 @@ function Show-PairDialog {
     $dlg.Controls.Add($txtConn)
 
     # ---------- 历史地址下拉（点地址框弹出；点行填入，点右侧 × 删除） ----------
-    $state = @{ mode = 'conn' }
+    $state = @{ mode = 'conn'; codeFocused = $false }
 
     $histPop = New-Object System.Windows.Forms.ListBox
     $histPop.Visible = $false
@@ -769,6 +777,10 @@ function Show-PairDialog {
             if ($p) {
                 $found.pair = $p
                 if (-not $txtPair.Text.Trim()) { $txtPair.Text = $p }
+                if (-not $state.codeFocused -and -not $txtCode.Text.Trim()) {
+                    $state.codeFocused = $true
+                    $txtCode.Focus()      # 地址已填好，光标直接落在配对码框
+                }
             }
             if ($c) {
                 $found.conn = $c
@@ -778,11 +790,56 @@ function Show-PairDialog {
                 $lblMsg.ForeColor = [System.Drawing.Color]::ForestGreen
                 $pText = if ($p) { $p } else { '未广播' }
                 $cText = if ($c) { $c } else { '未广播' }
-                $lblMsg.Text = ("已发现  配对: " + $pText + "`n已发现  连接: " + $cText)
+                $tail = if ($p -and -not $txtCode.Text.Trim()) { "`n配对地址已填好，敲 6 位配对码后按回车。" } else { '' }
+                $lblMsg.Text = ("已发现  配对: " + $pText + "`n已发现  连接: " + $cText + $tail)
             }
         } catch { }
     })
     $timer.Start()
+
+    # 开窗就立刻查一次 mDNS：手机配对弹窗（无论「配对码」还是「二维码」那页）开着时会广播
+    # _adb-tls-pairing，通常 1 秒内就能把「配对地址」连带端口都填好，用户只剩 6 位数字要敲。
+    $grabPairing = {
+        try {
+            $p = Get-PairingTarget
+            $c = Get-ConnectionTarget
+            if ($p) {
+                $found.pair = $p
+                if (-not $txtPair.Text.Trim()) { $txtPair.Text = $p }
+                if (-not $state.codeFocused -and -not $txtCode.Text.Trim()) {
+                    $state.codeFocused = $true
+                    $txtCode.Focus()
+                }
+            }
+            if ($c) {
+                $found.conn = $c
+                if (-not $txtConn.Text.Trim()) { $txtConn.Text = $c }
+            }
+            return $p
+        } catch { return '' }
+    }
+    # 必须等窗口真正显示后再抓广播：ShowDialog 之前调用 Focus() 不会生效；
+    # 而 WinForms 在 Shown 之后还会把焦点给第一个控件，所以用 BeginInvoke 排到那之后执行。
+    $dlg.Add_Shown({
+        $dlg.BeginInvoke([Action]{
+            $p0 = & $grabPairing
+            if ($p0) {
+                $lblMsg.ForeColor = [System.Drawing.Color]::ForestGreen
+                $lblMsg.Text = ('已自动填入配对地址：' + $p0 + "`n把手机弹窗上的 6 位配对码敲进来，按回车即配对并连接。")
+                if (-not $txtCode.Text.Trim()) { $state.codeFocused = $true; $txtCode.Focus() }
+            }
+            elseif ($txtPair.Text.Trim()) {
+                $txtCode.Focus()      # 地址已经有（手填/历史），光标直接落在配对码
+            }
+            else {
+                $txtPair.Focus()      # 完全没有线索：先让用户填/点「自动发现」
+            }
+        }) | Out-Null
+    })
+
+    $txtCode.Font = New-Object System.Drawing.Font('Consolas', 11, [System.Drawing.FontStyle]::Bold)
+    $dlg.AcceptButton = $btnPairGo     # 回车 = 配对并连接（配对码框里敲完直接回车）
+    $dlg.CancelButton = $btnCancel     # Esc = 取消（扫描中则只请求取消）
 
     $doPair = {
         if ($script:pairBusy) { return }
@@ -860,11 +917,14 @@ function Show-PairDialog {
             $dlg.Refresh()
             $p = Get-PairingTarget
             $c = Get-ConnectionTarget
-            if ($p) { $found.pair = $p; $txtPair.Text = $p }
+            if ($p) {
+                $found.pair = $p; $txtPair.Text = $p
+                if (-not $txtCode.Text.Trim()) { $txtCode.Focus() }
+            }
             if ($c) { $found.conn = $c; $txtConn.Text = $c }
             if ($p -or $c) {
                 $lblMsg.ForeColor = [System.Drawing.Color]::ForestGreen
-                $lblMsg.Text = ('已发现  配对: ' + $(if ($p) { $p } else { '无' }) + '   连接: ' + $(if ($c) { $c } else { '无' }))
+                $lblMsg.Text = ('已发现  配对: ' + $(if ($p) { $p } else { '无' }) + '   连接: ' + $(if ($c) { $c } else { '无' }) + $(if ($p) { "`n敲 6 位配对码后按回车。" } else { '' }))
                 $timer.Start()
                 return
             }
