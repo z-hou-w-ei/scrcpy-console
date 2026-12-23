@@ -96,10 +96,25 @@ scrcpy-console/
 > 运行目录里 `scrcpy.exe` 是启动器、`scrcpy-core.exe` 是上游本体，两者不要搞反。
 > 想把仓库直接当运行目录用也可以：`install.ps1 -TargetDir <仓库根目录>`，此时生成的 `scrcpy.exe` 已在 `.gitignore` 里排除。
 
+## 单文件版（一个 exe）
+
+不想装目录、只想拷一个文件到别的电脑（比如教室的多媒体机）时用它：
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-single.ps1 -Source "C:\HACKAPP\scrcpy" -Out "C:\HACKAPP\手机投屏.exe"
+```
+
+* 产物是**一个 exe**（约 25 MB）：scrcpy 本体、adb、SDL/FFmpeg 依赖、全部 ps1 脚本、图标、热点开关 cmd 都作为内嵌资源带在里面，双击即用，不用装 PowerShell 模块，也不需要别的文件。
+* 运行时解包到 `%LOCALAPPDATA%\ScrcpyConsole\app\<构建号>\`，用系统自带的 Windows PowerShell 5.1 以无窗口方式拉起 `scrcpy-gui.ps1`（移动热点用的 WinRT 接口只有 5.1 那套能用）。
+* 用户状态单独放 `%LOCALAPPDATA%\ScrcpyConsole\data\`：`wifi.json`（记过的设备）、`hotspot-session.json`、`brightness-session.json`、`gui-trace.log`。升级换版本时脚本在**新目录**里跑，所以不会和正在运行的 `adb.exe` 抢文件锁，历史设备与热点还原记录也不会丢；旧版本目录在下次启动时自动清掉。
+* 支持参数透传：`手机投屏.exe --wifi`、`--auto` 等原样交给面板脚本。
+* `dist\` 与 `build\` 已在 `.gitignore` 里，exe 本身不进仓库。
+
 ## 使用
 
 * **有线**：插数据线 → 面板选「USB 有线」→ 连接。
 * **无线**：手机与电脑连同一个局域网（或连电脑开的移动热点）→ 面板选「无线 WiFi」。
+  * **切到「无线 WiFi」就自动开热点**：选中无线模式的那一刻（不用等点「连接」），后台就把 Windows 移动热点改名为 `scrcpy` / 密码 `12345678` 并打开，状态栏显示「移动热点已就绪…」；切回「USB 有线」或关掉面板时，按记录把原来的名称、密码和开关状态还原。手机第一次需要手动连一次 `scrcpy` 并输入 `12345678`（Android 不会自动改连新网络的凭据）。
   * **免数据线的首次配对（Android 11+）**：手机上打开 `设置 → 系统 → 开发者选项 → 无线调试`，点「使用配对码配对设备」，让弹窗保持打开；电脑面板点「无线配对…」→「自动发现」→ 填手机弹窗上的 6 位配对码 →「配对并连接」。全程不需要插线，也不用 `adb tcpip 5555`。
   * 控制台会把配对/连接过的 `IP:端口` 记在 `wifi.json`（与脚本同目录，已在 `.gitignore` 中）：同一台手机只留一条、按最近使用排序、最多 12 条。点「配对地址」或「连接地址」输入框会弹出历史列表，点条目自动填入，点右侧 `×` 删掉该条。
   * **端口变了会自动找回来**：无线调试的端口每次开关都随机变，这是 Android 的限制，没有 root 改不了固定端口。连不上时控制台按 IP 依次做三件事——① 先试历史端口和 `5555`；② 自己发一次 mDNS 查询（不经过 `adb mdns`，多网卡或移动热点环境也尽量能用）；③ 并发扫 `30000–49999`（必要时再扫其他区间），命中的开放端口逐个 `adb connect` 验证，成功的端口自动写回 `wifi.json`。整体一般 5–10 秒，界面会实时显示「扫描 30000-34999…」。

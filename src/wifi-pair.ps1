@@ -605,7 +605,10 @@ function Resolve-AdbTarget {
 #            [{ ip, connPort, pairPort, updated }]
 #   updated / note  说明性字段
 
-function Get-WifiConfigPath { return (Join-Path $PSScriptRoot 'wifi.json') }
+function Get-WifiConfigPath {
+    if ($env:SCRCPY_DATA_DIR) { return (Join-Path $env:SCRCPY_DATA_DIR 'wifi.json') }
+    return (Join-Path $PSScriptRoot 'wifi.json')
+}
 
 function Read-WifiConfig {
     $p = Get-WifiConfigPath

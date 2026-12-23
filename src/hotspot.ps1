@@ -44,7 +44,9 @@ if ($PSVersionTable.PSEdition -eq 'Core') {
 
 $ErrorActionPreference = 'Stop'
 $scriptName = '热点'
-$sessionFile = Join-Path $PSScriptRoot 'hotspot-session.json'
+$sessionDir = $env:SCRCPY_DATA_DIR
+if (-not $sessionDir) { $sessionDir = $PSScriptRoot }
+$sessionFile = Join-Path $sessionDir 'hotspot-session.json'
 
 function Write-Line([string]$text, [string]$color = 'Gray') {
     if (-not $Quiet) { Write-Host $text -ForegroundColor $color }

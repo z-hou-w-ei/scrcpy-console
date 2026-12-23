@@ -150,3 +150,22 @@
 会话文件在 restore 成功后删除；`ConfigureAccessPointAsync` 单次写入 14ms，不需要管理员权限（Win10 2004+ 的 `GetCurrentAccessPointConfiguration` 才有读回接口，Win11 实测可用）。
 
 **注意**：`hotspot.ps1` 等其他脚本必须保持 **UTF-8 带 BOM**，否则 PowerShell 5.1 按 ANSI 读会把中文注释读坏。
+## 8. 单文件 exe + 切到无线自动开热点 —— 已实现
+
+**需求**：把整个投屏控制台打成一个可独立运行的单文件（双击即用，热点改名也做在里面）；并且打开无线投屏面板时（切到「无线 WiFi」）就自动打开移动热点、改名 scrcpy / 12345678，结束时还原。
+
+**实现做法**：
+
+* `src/launcher/SingleFileHost.cs` + `tools/build-single.ps1`：csc 把所有运行文件作为嵌入资源打进一个 winexe（约 25MB），启动时解包到 `%LOCALAPPDATA%\ScrcpyConsole\app\<构建号>\`，再用系统自带的 Windows PowerShell 5.1 无窗口拉起 `scrcpy-gui.ps1`；支持 `--wifi` / `--auto` 参数透传。
+* 用户状态目录 `%LOCALAPPDATA%\ScrcpyConsole\data\`（脚本认 `SCRCPY_DATA_DIR`）：`wifi.json`、`hotspot-session.json`、`brightness-session.json`、`gui-trace.log` 都在这里，升级换版本不丢；老版本放在 app 根目录的状态文件首次启动时自动搬过来，旧版本目录与根目录残留的静态文件自动清理。
+* 升级不再覆盖正在被占用的 `adb.exe`：每个构建号一个目录，新版本解到新目录。
+* `scrcpy-gui.ps1`：`rbWifi.CheckedChanged` → `Start-HotspotPrepare`（`Start-Process` 后台跑 `hotspot.ps1 -Action prepare`，定时器 500ms 轮询进程结束再回读状态，界面不卡）；切回 USB 触发 `Restore-Hotspot`；`Confirm-WifiHotspot` 改成「已准备过就等它 / 没准备就现在开始」，`Restore-Hotspot` 先等后台 prepare 结束（超时 12s 就杀掉）再还原。
+
+**实测**：
+
+| 操作 | 结果 |
+|---|---|
+| 面板切到「无线 WiFi」 | 2s 后热点 `On`，`scrcpy / 12345678`，状态栏「移动热点已就绪…」 |
+| 切回「USB 有线」/ 关面板 | 热点恢复原名称、原密码、原开关状态（原本 Off 就 Off） |
+| 单文件版 `手机投屏.exe` | 解包 25 个文件、控制台正常出面板，热点流程同上 |
+| 升级（构建号变化） | 解到新目录，data 目录保留，旧版本目录被清理，无 adb 文件锁报错 |

@@ -11,7 +11,9 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 function T([string]$m) {
     $line = (Get-Date -Format 'HH:mm:ss') + ' ' + $m
-    Add-Content -Path (Join-Path $here 'gui-trace.log') -Value $line
+    $dir = $script:dataDir
+    if (-not $dir) { $dir = $here }
+    Add-Content -Path (Join-Path $dir 'gui-trace.log') -Value $line
 }
 T 'script start'
 
@@ -31,6 +33,13 @@ if (-not $script:instanceMutex.WaitOne(0)) {
 }
 
 $here    = Split-Path -Parent $MyInvocation.MyCommand.Path
+# 用户状态（wifi.json / 会话 / 日志）放哪：单文件版由启动器通过环境变量指定一个固定目录，
+# 换新版本时脚本在别的文件夹里跑，这些数据也不会跟着丢。
+$script:dataDir = $env:SCRCPY_DATA_DIR
+if (-not $script:dataDir) { $script:dataDir = $here }
+if (-not (Test-Path -LiteralPath $script:dataDir)) {
+    New-Item -ItemType Directory -Path $script:dataDir -Force -ErrorAction SilentlyContinue | Out-Null
+}
 $launcher = Join-Path $here 'scrcpy.exe'        # 双击入口（本控制台的启动器）
 $scrcpy   = Join-Path $here 'scrcpy-core.exe'   # 真正的 scrcpy 本体
 $adb    = Join-Path $here 'adb.exe'
@@ -50,7 +59,7 @@ T ('wifi-pair helper: ' + $script:pairHelper)
 # 低亮投屏：原生亮度存取与还原（brightness.ps1）
 $script:brightnessHelperOK = $false
 if (Test-Path $brightnessHelper) {
-    . $brightnessHelper -AdbExe $adb -ConfigDir $here
+    . $brightnessHelper -AdbExe $adb -ConfigDir $script:dataDir
     $script:brightnessHelperOK = $true
 }
 T ('brightness helper: ' + $script:brightnessHelperOK)
@@ -71,10 +80,12 @@ function Stop-DimBrightness {
 # 无线模式：连接前把热点改名为 scrcpy / 12345678 并开起来，同时记住原来的名称、
 # 密码和开关状态；断开时按记录还原 —— 原来开着就还开着，原来关着就关掉。
 $hotspotScript = Join-Path $here 'hotspot.ps1'
-$script:hotspotSessionFile = Join-Path $here 'hotspot-session.json'
+$script:hotspotSessionFile = Join-Path $script:dataDir 'hotspot-session.json'
 $script:hotspotSsid = 'scrcpy'
 $script:hotspotPass = '12345678'
 $script:hotspotPrepared = $false
+$script:hotspotPending = $null      # 后台 prepare 进程
+$script:hotspotTimer = $null        # 轮询它的界面定时器（窗体建好后创建）
 
 function Invoke-Hotspot([string]$act) {
     if (-not (Test-Path $hotspotScript)) { return }
@@ -103,26 +114,59 @@ function Get-HotspotInfo {
     return $map
 }
 
-function Confirm-WifiHotspot {
-    $info = Get-HotspotInfo
-    if (-not $info) { T 'hotspot: helper unavailable, skip'; return }
-    T ('hotspot: before state=' + $info['state'] + ' ssid=' + $info['ssid'])
-    Set-Status ('正在把移动热点设为 ' + $script:hotspotSsid + ' …') 'idle'
+# 后台改名 + 开热点：切到「无线 WiFi」就立刻开始，界面不卡
+function Start-HotspotPrepare {
+    if ($script:hotspotPrepared) { return }
+    if (-not (Test-Path $hotspotScript)) { T 'hotspot: helper unavailable, skip'; return }
     $script:hotspotPrepared = $true
-    & 'powershell.exe' -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden `
-        -File "`"$hotspotScript`"" -Action prepare -Quiet `
-        -Ssid $script:hotspotSsid -Passphrase $script:hotspotPass 2>$null | Out-Null
-    for ($i = 0; $i -lt 24; $i++) {
-        Start-Sleep -Milliseconds 500
-        if ((Get-HotspotState) -eq 'On') { break }
+    T 'hotspot: prepare start (background)'
+    Set-Status ('正在打开移动热点并改名为 ' + $script:hotspotSsid + ' …') 'idle'
+    try {
+        $script:hotspotPending = Start-Process -FilePath 'powershell.exe' -PassThru -WindowStyle Hidden `
+            -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+            '-File', "`"$hotspotScript`"", '-Action', 'prepare', '-Quiet',
+            '-Ssid', $script:hotspotSsid, '-Passphrase', $script:hotspotPass)
+    } catch {
+        T ('hotspot: prepare spawn failed: ' + $_.Exception.Message)
+        $script:hotspotPending = $null
     }
+    if ($script:hotspotTimer) { $script:hotspotTimer.Start() }
+}
+
+# 连接前确保热点真的就绪：后台还没跑完就等它（最多 12 秒）
+function Wait-HotspotPrepare {
+    if (-not $script:hotspotPending) { return }
+    T 'hotspot: waiting for background prepare'
+    try {
+        if (-not $script:hotspotPending.WaitForExit(12000)) { $script:hotspotPending.Kill() }
+    } catch { }
+    $script:hotspotPending = $null
+    if ($script:hotspotTimer) { $script:hotspotTimer.Stop() }
+}
+
+function Confirm-WifiHotspot {
+    if (-not (Test-Path $hotspotScript)) { T 'hotspot: helper unavailable, skip'; return }
+    if (-not $script:hotspotPrepared) {
+        $info = Get-HotspotInfo
+        if (-not $info) { T 'hotspot: helper unavailable, skip'; return }
+        T ('hotspot: before state=' + $info['state'] + ' ssid=' + $info['ssid'])
+        Start-HotspotPrepare
+    }
+    Wait-HotspotPrepare
     $after = Get-HotspotInfo
-    if ($after) { T ('hotspot: after state=' + $after['state'] + ' ssid=' + $after['ssid'] + ' pass=' + $after['pass']) }
-    Set-Status ('移动热点已就绪：' + $script:hotspotSsid + ' / ' + $script:hotspotPass + '，等待手机接入…') 'idle'
+    if ($after) {
+        T ('hotspot: after state=' + $after['state'] + ' ssid=' + $after['ssid'] + ' pass=' + $after['pass'])
+        if ($after['state'] -eq 'On') {
+            Set-Status ('移动热点已就绪：' + $after['ssid'] + ' / ' + $after['pass'] + '，等待手机接入…') 'idle'
+            return
+        }
+    }
+    Set-Status '热点没能自动开启，请手动打开「移动热点」后再连接' 'err'
 }
 
 function Restore-Hotspot {
     if (-not $script:hotspotPrepared) { return }
+    Wait-HotspotPrepare
     $script:hotspotPrepared = $false
     if (-not (Test-Path $hotspotScript)) { return }
     T 'hotspot: restoring previous name / password / state'
@@ -1077,6 +1121,7 @@ function Connect-Mirror {
         $serial = Get-WifiSerial($txtIp.Text.Trim())
         if (-not $serial -and $script:pairHelper) {
             Set-Status '未发现已连接的无线设备，打开配对窗口…' 'idle'
+            T 'pair: invoked from connect'
             $serial = Show-PairDialog
             if ($serial) { $txtIp.Text = $serial }
         }
@@ -1220,11 +1265,32 @@ $rbWifi.Add_CheckedChanged({
     $txtIp.Enabled = $rbWifi.Checked
     $lblIp.Enabled = $rbWifi.Checked
     $btnPair.Enabled = ($rbWifi.Checked -and $script:pairHelper)
+    # 切到无线就立刻开热点并改名，不用等点「连接」；切回 USB 就还原
+    if ($rbWifi.Checked) { Start-HotspotPrepare } else { Restore-Hotspot }
+})
+
+# 后台热点准备的看门狗：进程结束就回读状态、更新提示
+$script:hotspotTimer = New-Object System.Windows.Forms.Timer
+$script:hotspotTimer.Interval = 500
+$script:hotspotTimer.Add_Tick({
+    if (-not $script:hotspotPending) { $script:hotspotTimer.Stop(); return }
+    if (-not $script:hotspotPending.HasExited) { return }
+    $script:hotspotTimer.Stop()
+    $script:hotspotPending = $null
+    $after = Get-HotspotInfo
+    if ($after -and $after['state'] -eq 'On') {
+        T ('hotspot: ready in background ssid=' + $after['ssid'])
+        Set-Status ('移动热点已就绪：' + $after['ssid'] + ' / ' + $after['pass'] + '，手机连上后点「连接」') 'idle'
+    } else {
+        T 'hotspot: background prepare did not reach On'
+        Set-Status '热点没能自动开启，请手动打开「移动热点」后再连接' 'err'
+    }
 })
 $txtIp.Enabled = $false
 $lblIp.Enabled = $false
 
 $btnPair.Add_Click({
+    T 'pair: invoked from button'
     $got = Show-PairDialog
     if ($got) {
         $txtIp.Text = $got

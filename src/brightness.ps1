@@ -38,7 +38,7 @@ param(
 )
 
 $script:adb = if ($AdbExe) { $AdbExe } else { Join-Path $PSScriptRoot 'adb.exe' }
-$script:configDir = if ($ConfigDir) { $ConfigDir } else { $PSScriptRoot }
+$script:configDir = if ($ConfigDir) { $ConfigDir } elseif ($env:SCRCPY_DATA_DIR) { $env:SCRCPY_DATA_DIR } else { $PSScriptRoot }
 $script:sessionFile = Join-Path $script:configDir 'brightness-session.json'
 
 function Get-OnlineSerials {
