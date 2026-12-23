@@ -68,10 +68,13 @@ function Stop-DimBrightness {
 }
 
 # ---------- hotspot helpers (WiFi mirroring needs the mobile hotspot) ----------
-# 无线模式：连接前自动开热点；断开后只在"本次是我们开的"情况下关掉，
-# 原本就开着的热点保持不动。
+# 无线模式：连接前把热点改名为 scrcpy / 12345678 并开起来，同时记住原来的名称、
+# 密码和开关状态；断开时按记录还原 —— 原来开着就还开着，原来关着就关掉。
 $hotspotScript = Join-Path $here 'hotspot.ps1'
-$script:hotspotStartedByUs = $false
+$script:hotspotSessionFile = Join-Path $here 'hotspot-session.json'
+$script:hotspotSsid = 'scrcpy'
+$script:hotspotPass = '12345678'
+$script:hotspotPrepared = $false
 
 function Invoke-Hotspot([string]$act) {
     if (-not (Test-Path $hotspotScript)) { return }
@@ -86,29 +89,56 @@ function Get-HotspotState {
     return (($out | Out-String).Trim())
 }
 
-function Confirm-WifiHotspot {
-    $state = Get-HotspotState
-    if (-not $state) { return }
-    if ($state -eq 'On') {
-        T 'hotspot: already on, keep it as is'
-        return
+function Get-HotspotInfo {
+    # 返回 @{ state='On'; ssid='..'; pass='..' }；拿不到时返回 $null
+    if (-not (Test-Path $hotspotScript)) { return $null }
+    $out = & 'powershell.exe' -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden `
+        -File "`"$hotspotScript`"" -Action info -Quiet 2>$null
+    $map = @{}
+    foreach ($line in @($out)) {
+        $s = ([string]$line).Trim()
+        if ($s -match '^(state|ssid|pass)=(.*)$') { $map[$matches[1]] = $matches[2] }
     }
-    T ('hotspot: state=' + $state + ' -> starting')
-    Set-Status '正在开启移动热点…' 'idle'
-    Invoke-Hotspot 'start'
-    for ($i = 0; $i -lt 12; $i++) {
-        Start-Sleep -Milliseconds 800
+    if (-not $map['state']) { return $null }
+    return $map
+}
+
+function Confirm-WifiHotspot {
+    $info = Get-HotspotInfo
+    if (-not $info) { T 'hotspot: helper unavailable, skip'; return }
+    T ('hotspot: before state=' + $info['state'] + ' ssid=' + $info['ssid'])
+    Set-Status ('正在把移动热点设为 ' + $script:hotspotSsid + ' …') 'idle'
+    $script:hotspotPrepared = $true
+    & 'powershell.exe' -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden `
+        -File "`"$hotspotScript`"" -Action prepare -Quiet `
+        -Ssid $script:hotspotSsid -Passphrase $script:hotspotPass 2>$null | Out-Null
+    for ($i = 0; $i -lt 24; $i++) {
+        Start-Sleep -Milliseconds 500
         if ((Get-HotspotState) -eq 'On') { break }
     }
-    $script:hotspotStartedByUs = $true
-    Set-Status '移动热点已开启，等待手机接入…' 'idle'
+    $after = Get-HotspotInfo
+    if ($after) { T ('hotspot: after state=' + $after['state'] + ' ssid=' + $after['ssid'] + ' pass=' + $after['pass']) }
+    Set-Status ('移动热点已就绪：' + $script:hotspotSsid + ' / ' + $script:hotspotPass + '，等待手机接入…') 'idle'
 }
 
 function Restore-Hotspot {
-    if (-not $script:hotspotStartedByUs) { return }
-    T 'hotspot: turning off (it was off before this session)'
-    Invoke-Hotspot 'stop'
-    $script:hotspotStartedByUs = $false
+    if (-not $script:hotspotPrepared) { return }
+    $script:hotspotPrepared = $false
+    if (-not (Test-Path $hotspotScript)) { return }
+    T 'hotspot: restoring previous name / password / state'
+    & 'powershell.exe' -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden `
+        -File "`"$hotspotScript`"" -Action restore -Quiet 2>$null | Out-Null
+    $after = Get-HotspotInfo
+    if ($after) { T ('hotspot: restored state=' + $after['state'] + ' ssid=' + $after['ssid']) }
+}
+
+# 上次异常退出（进程被杀、断电）可能把热点留在 scrcpy / 12345678，
+# 启动时后台还原一次，不阻塞界面。
+if ((Test-Path $hotspotScript) -and (Test-Path $script:hotspotSessionFile)) {
+    T 'hotspot: leftover session at startup, restoring in background'
+    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden `
+        -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+        '-File', "`"$hotspotScript`"", '-Action', 'restore', '-Quiet')
 }
 
 if (-not (Test-Path $scrcpy)) {

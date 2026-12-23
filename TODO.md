@@ -127,3 +127,26 @@
 **为什么不做二维码配对**：二维码方向反了——手机扫完是**手机去连电脑**的端口，电脑侧要跑 SPAKE2(edwards25519)+HKDF+AES-GCM 的配对服务端。adb 37.0.1 二进制里连 `WIFI:T:ADB` 字符串都没有（`pair` 只有客户端 `HOST[:PORT] [CODE]`），Android Studio 是自带一套 Java 实现才做到的；.NET 连 curve25519 原语都没有，PowerShell 脚本里实现不了。
 
 ---
+## 7. 无线投屏时热点改名 scrcpy / 12345678，断开还原 —— **已实现**
+
+**需求**：用无线投屏时自动把移动热点开起来并把名称/密码改成 `scrcpy` / `12345678`，手机直接连这个 SSID；结束投屏时把名称密码改回去，并恢复原来的开关状态（原来是开的就还开着，原来是关的就关掉）。
+
+**实现做法**（`src/hotspot.ps1` + `src/scrcpy-gui.ps1`）：
+
+* `hotspot.ps1` 新增两个动作：
+  * `prepare -Ssid scrcpy -Passphrase 12345678`：先读当前 `TetheringOperationalState` 和 `GetCurrentAccessPointConfiguration()` 的 SSID/密码，写进 `hotspot-session.json`（**只在第一次写**，避免上次残留的 scrcpy 覆盖真正的原值）；名称或密码不一致时先停热点（热着改名会把已连手机踢下线，也容易写不进去），再 `ConfigureAccessPointAsync` 并回读校验，最后确保热点为 `On`
+  * `restore`：读会话文件 → 先停热点 → 名称/密码写回原值 → 按 `WasOn` 决定重新开启还是保持关闭 → 删除会话文件
+  * 另加 `info -Quiet`（机读输出 `state=` / `ssid=` / `pass=`），`status` 的非静默输出也带上名称密码
+* `scrcpy-gui.ps1`：`Confirm-WifiHotspot` 改为先 `info` 记录原状态再 `prepare`，之后轮询到 `On` 才继续找设备；`Restore-Hotspot` 改为调 `restore`（不再只处理"本次是我们开的"）；控制台启动时若发现 `hotspot-session.json` 残留（上次被强杀/断电），后台异步还原一次，不阻塞界面
+* 无线复制/配对/连接/看门狗/退出这几条结束路径都走同一个 `Restore-Hotspot`，只还原一次
+
+**实测（Meizu 20 Pro 无关，纯 Windows 侧；本机 IP 走以太网）**：
+
+| 场景 | prepare 后 | restore 后 | 耗时 |
+|---|---|---|---|
+| 原本热点关闭（zhou12234 / Zhou1234234zhou） | On，scrcpy / 12345678 | Off，zhou12234 / Zhou1234234zhou | 2s / 3s |
+| 原本热点开着 | On，scrcpy / 12345678 | **On**，zhou12234 / Zhou1234234zhou | 3s / 3s |
+
+会话文件在 restore 成功后删除；`ConfigureAccessPointAsync` 单次写入 14ms，不需要管理员权限（Win10 2004+ 的 `GetCurrentAccessPointConfiguration` 才有读回接口，Win11 实测可用）。
+
+**注意**：`hotspot.ps1` 等其他脚本必须保持 **UTF-8 带 BOM**，否则 PowerShell 5.1 按 ANSI 读会把中文注释读坏。

@@ -24,7 +24,7 @@ A Windows front-end for scrcpy: turns the command-line screen mirroring tool int
 |---|---|
 | GUI console | Double-click entry, no console window; hides into the tray after connecting |
 | USB / Wi-Fi | Radio switch in the panel; Wi-Fi mode makes sure the hotspot is up first |
-| Hotspot lifecycle | Turns the Windows mobile hotspot on before a Wi-Fi session and restores the previous state afterwards (stays on if it was already on) |
+| Hotspot lifecycle | Renames the hotspot to `scrcpy` / `12345678` and turns it on before a Wi-Fi session, then restores the previous SSID, password and on/off state afterwards (stays on if it was on, off if it was off) |
 | Auto keyboard layout | Switches to US English while the mirror window has focus, restores the previous layout when focus leaves |
 | Free mouse | `--mouse=sdk`, so the cursor can cross the mirror window border |
 | Keep awake | `--stay-awake` keeps the phone unlocked while mirroring |
@@ -101,7 +101,7 @@ Files under `vendor/scrcpy/` are **not** this project's work — they are an unm
   * **The pairing address fills itself in**: while the phone's “Pair device with pairing code” dialog is open it advertises `_adb-tls-pairing`, so within a second of opening the pair window the console fills “配对地址” (port included) and puts the caret in “配对码”. Type the 6 digits and press **Enter** — Enter is “配对并连接”, Esc is “取消”.
   * **A running scan can be cancelled at any time**: if you hit “自动发现” by accident you no longer have to wait it out. Pressing “取消” makes the scanner leave at its next checkpoint (usually a few hundred milliseconds, at worst the time of one port slice), the status line reads “已取消自动发现”, and the buttons are re-enabled immediately. While a scan is in flight the “自动发现 / 配对并连接 / 仅连接” buttons are greyed out so a second scan cannot be stacked on top of the first.
   * The legacy route still works: connect over USB once, and the console runs `adb tcpip 5555`, reads the phone IP and connects wirelessly.
-  * Wi-Fi mode turns the hotspot on before connecting and restores the previous state on disconnect.
+  * Wi-Fi mode renames the mobile hotspot to **`scrcpy` / `12345678`** and turns it on before connecting (just join the `scrcpy` network from the phone), then restores the previous SSID, password and on/off state on disconnect.
   * mDNS discovery prefers devices **inside the local subnet**, so it will not grab somebody else's phone on the same LAN; if nothing is found, type `IP:port` into the “无线地址” box.
 * **Low-brightness mode (the phone panel barely glows)**: tick “低亮投屏” and the console pushes the phone's actual output brightness to the lowest step before connecting (through DisplayManager's `cmd display set-brightness`, because writing `settings put screen_brightness` alone changes nothing on some ROMs), then restores the original value on disconnect.
   * After applying, it reads back `mScreenBrightness` from `dumpsys display` to verify; if the panel did not actually go down the console says so instead of pretending.
@@ -128,7 +128,7 @@ scrcpy's built-in shortcuts inside the mirror window:
 
 * Wi-Fi mirroring needs a shared network (PC hotspot or same LAN); `adb connect` cannot cross subnets.
 * On a 2.4 GHz hotspot the usable throughput is roughly 15–17 Mbps; the Standard preset (16 Mbps / 60 fps) fits, switch to Smooth if it stutters.
-* The hotspot is toggled through the Windows WinRT tethering API — the same switch as in Settings. No credentials are written; the SSID/password are whatever is already configured in Windows.
+* The hotspot is driven through the Windows WinRT tethering API — the same switch as in Settings, no admin rights needed. During a Wi-Fi session the SSID/password are temporarily set to `scrcpy` / `12345678`; the original values and on/off state are kept in `hotspot-session.json`, restored on disconnect and also cleaned up at console startup if a previous run left them behind.
 * Pinning to the Windows 11 Start screen cannot be scripted; right-click the Start Menu shortcut once.
 
 Planned improvements live in [`TODO.md`](TODO.md), each with current behaviour, expected behaviour and an implementation direction.
